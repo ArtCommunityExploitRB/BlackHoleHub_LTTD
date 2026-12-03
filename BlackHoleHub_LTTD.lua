@@ -568,7 +568,19 @@ local function findRayfield()
     return nil
 end
 
--- Плашка «● REC» — наша собственная, кликабельна как «Стоп» (нужна на телефоне).
+-- Скрываем Rayfield на время записи / воспроизведения и возвращаем после
+local rfPrev
+local function hideRayfield()
+    local g = findRayfield()
+    if g and rfPrev == nil then rfPrev = g.Enabled g.Enabled = false end
+end
+local function restoreRayfield()
+    local g = findRayfield()
+    if g and rfPrev ~= nil then g.Enabled = rfPrev end
+    rfPrev = nil
+end
+
+-- Плашка «● REC» / «▶ PLAY» — наша собственная, кликабельна как «Стоп» (нужна на телефоне).
 -- Клики по ней не записываются.
 local recGui, recBtn
 local function hideRecOverlay()
@@ -576,23 +588,24 @@ local function hideRecOverlay()
     recGui, recBtn = nil, nil
 end
 
-local function showRecOverlay()
+local function showOverlay(kind)
     hideRecOverlay()
     pcall(function()
+        local isRec = (kind == "REC")
         recGui = Instance.new("ScreenGui")
         recGui.Name = "BHL_Rec"
         recGui.IgnoreGuiInset = true
         recGui.ResetOnSpawn = false
         recGui.DisplayOrder = 2147483001
         local b = Instance.new("TextButton")
-        b.Size = UDim2.fromOffset(170, 34)
+        b.Size = UDim2.fromOffset(180, 34)
         b.AnchorPoint = Vector2.new(1, 0)
         b.Position = UDim2.new(1, -10, 0, 10)
-        b.BackgroundColor3 = Color3.fromRGB(170, 25, 25)
+        b.BackgroundColor3 = isRec and Color3.fromRGB(170, 25, 25) or Color3.fromRGB(30, 130, 60)
         b.TextColor3 = Color3.new(1, 1, 1)
         b.Font = Enum.Font.GothamBold
         b.TextSize = 15
-        b.Text = "● REC"
+        b.Text = isRec and "● REC" or "▶ PLAY"
         local c = Instance.new("UICorner")
         c.CornerRadius = UDim.new(0, 8)
         c.Parent = b
@@ -600,13 +613,20 @@ local function showRecOverlay()
         recGui.Parent = PlayerGui
         recBtn = b
         b.Activated:Connect(function()
-            if Recorder.active then Recorder.stop(false) end
+            if isRec then
+                if Recorder.active then Recorder.stop(false) end
+            else
+                if Replay.playing then Replay.stop() end
+            end
         end)
-        local t0 = Recorder.t0
+        local t0 = os.clock()
         task.spawn(function()
-            while Recorder.active and Recorder.t0 == t0 and recBtn == b do
+            while recBtn == b do
+                local alive = isRec and Recorder.active or ((not isRec) and Replay.playing)
+                if not alive then break end
                 local sec = math.floor(os.clock() - t0)
-                b.Text = ("● REC %d:%02d  [%s]"):format(sec // 60, sec % 60, pcMode() and "F8" or "STOP")
+                local key = pcMode() and (isRec and "F8" or "F5") or "STOP"
+                b.Text = ("%s %d:%02d  [%s]"):format(isRec and "● REC" or "▶ PLAY", sec // 60, sec % 60, key)
                 task.wait(0.5)
             end
         end)
@@ -825,9 +845,8 @@ function Recorder.start()
     Recorder.name = name
     Recorder.active = true
     -- окно Rayfield скрываем на время записи, чтобы клики по нему не попали в макрос
-    local rg = findRayfield()
-    if rg then Recorder.rfWasEnabled = rg.Enabled rg.Enabled = false end
-    showRecOverlay()
+    hideRayfield()
+    showOverlay("REC")
     hookRecorderSources()
 
     local char = LocalPlayer.Character
@@ -854,9 +873,7 @@ function Recorder.stop(byUi, sync)
     Recorder.saving = true
     Recorder.busyUntil = os.clock() + 3
     hideRecOverlay()
-    local rg = findRayfield()
-    if rg and Recorder.rfWasEnabled ~= nil then rg.Enabled = Recorder.rfWasEnabled end
-    Recorder.rfWasEnabled = nil
+    restoreRayfield()
     Recorder.endT = nowSec()
     for _, c in ipairs(Recorder.conns or {}) do pcall(function() c:Disconnect() end) end
     Recorder.conns = {}
@@ -1103,6 +1120,21 @@ function Replay.stop(silent)
         if prevFov then pcall(function() cam.FieldOfView = prevFov end) end
     end
     prevCamType, prevFov = nil, nil
+
+    -- возвращаем персонажа туда, где он стоял до запуска; скорость обнуляем
+    local char = LocalPlayer.Character
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    if hrp then
+        hrp.AssemblyLinearVelocity = Vector3.zero
+        hrp.AssemblyAngularVelocity = Vector3.zero
+        if Replay.startCF and not Replay.noMove then hrp.CFrame = Replay.startCF end
+    end
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    if cam and hum then pcall(function() cam.CameraSubject = hum end) end
+    Replay.startCF = nil
+
+    hideRecOverlay()
+    restoreRayfield()
     if not silent then notify("Macros", "■ Остановлено", 2) end
     setStatus("Остановлено")
 end
@@ -1253,9 +1285,18 @@ end
 local function runEntry(e)
     local a, f = e.a, e.f
     if f == "Move" then
+        if Replay.noMove then return end
         local char = LocalPlayer.Character
         local hrp = char and char:FindFirstChild("HumanoidRootPart")
-        if hrp and a.CFrame then hrp.CFrame = CFrame.new(unpack(a.CFrame)) end
+        if hrp and a.CFrame then
+            local cf = CFrame.new(unpack(a.CFrame))
+            -- не телепортируем в пустоту / под карту
+            if cf.Position.Y < workspace.FallenPartsDestroyHeight + 30 then return end
+            hrp.CFrame = cf
+            -- гасим скорость: иначе гравитация копится между кадрами и персонаж улетает/проваливается
+            hrp.AssemblyLinearVelocity = Vector3.zero
+            hrp.AssemblyAngularVelocity = Vector3.zero
+        end
     elseif f == "Camera" then
         local cam = workspace.CurrentCamera
         if cam and a.CFrame then
@@ -1332,6 +1373,20 @@ function Replay.start(name)
     local tl = buildTimeline(macro.Actions, remoteMode)
     if #tl == 0 then notify("Macros", "В макросе нет исполняемых действий", 3) return end
 
+    -- движение отключаем, если макрос записан на другой карте (иначе персонаж окажется за картой / упадёт)
+    local mdata = ReplicatedStorage:FindFirstChild("MatchData")
+    local mapV = mdata and mdata:FindFirstChild("MapId")
+    local curMap = mapV and mapV.Value
+    Replay.noMove = (not IN_GAME) or (macro.Map ~= nil and curMap ~= nil and macro.Map ~= curMap)
+    if Replay.noMove then
+        notify("Macros", ("Движение отключено: карта макроса «%s», сейчас «%s»"):format(tostring(macro.Map), tostring(curMap)), 5)
+    end
+    local ch0 = LocalPlayer.Character
+    local hrp0 = ch0 and ch0:FindFirstChild("HumanoidRootPart")
+    Replay.startCF = hrp0 and hrp0.CFrame or nil
+
+    hideRayfield()
+    showOverlay("PLAY")
     Replay.playing = true
     Replay.token = Replay.token + 1
     local myToken = Replay.token
@@ -1689,5 +1744,6 @@ task.spawn(function()
     })
 
     refreshMacros()
+    if Replay.playing or Recorder.active then task.defer(hideRayfield) end
     notify("BlackHoleHub_LTTD", "by ART1XL1S — загружено", 2)
 end)
