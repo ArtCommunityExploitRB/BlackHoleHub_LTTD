@@ -827,6 +827,8 @@ end
 
 function Recorder.start()
     if Recorder.active or Recorder.starting then return end
+    if Recorder.saving then notify("Запись", "Подожди, идёт сохранение…", 2) return end
+    if os.clock() < (Recorder.busyUntil or 0) then return end
     if Replay.playing then notify("Запись", "Сначала останови макрос", 3) return end
     local name = pcfg.selectedMacro
     if not name or name == "" or name == NO_MACRO then
@@ -860,12 +862,38 @@ function Recorder.start()
     setStatus("● Запись: " .. name)
 end
 
-function Recorder.stop(byUi)
+-- Стоп: запись выключается СРАЗУ, а тяжёлое сохранение идёт в фоне.
+-- Пока идёт сохранение (и ещё пару секунд после) новая запись не стартует —
+-- раньше повторное нажатие F8 во время «зависания» запускало запись заново.
+function Recorder.stop(byUi, sync)
     if not Recorder.active then return end
     Recorder.active = false
+    Recorder.saving = true
+    Recorder.busyUntil = os.clock() + 3
+    Recorder.endT = nowSec()
     for _, c in ipairs(Recorder.conns or {}) do pcall(function() c:Disconnect() end) end
     Recorder.conns = {}
-    local endT = nowSec()
+    if sync then -- телепорт: сохраняем сразу, фоновый поток может не успеть
+        pcall(Recorder.finish, byUi)
+        Recorder.saving = false
+        return
+    end
+    notify("Запись", "■ Остановлено, сохраняю…", 3)
+    setStatus("Сохраняю…")
+    task.spawn(function()
+        task.wait(0.1)
+        local ok, err = pcall(Recorder.finish, byUi)
+        if not ok then
+            warn("[BHL] save error:", err)
+            notify("Запись", "Ошибка сохранения!", 4)
+        end
+        Recorder.saving = false
+        Recorder.busyUntil = os.clock() + 1
+    end)
+end
+
+function Recorder.finish(byUi)
+    local endT = Recorder.endT or nowSec()
 
     -- закрываем незавершённые нажатия
     for _, a in pairs(Recorder.pendClick) do a.Hold = r3(math.max(endT - a.Time, 0.05)) end
@@ -1398,7 +1426,7 @@ local function queueSelf(showNotify)
 end
 
 track(LocalPlayer.OnTeleport:Connect(function()
-    if Recorder.active then Recorder.stop(false) end -- запись не теряется при телепорте
+    if Recorder.active then Recorder.stop(false, true) end -- запись не теряется при телепорте
     if cfg.autoExecute then queueSelf(false) end
 end))
 if cfg.autoExecute then task.defer(queueSelf, false) end
