@@ -2,7 +2,7 @@
     BlackHoleHub_LTTD  by  ART1XL1S      (UI: Rayfield)
     Игра: Legacy   PlaceId игры 131703399727686 | лобби 93712201161812
 
-    Папка MacrosBHL_LTTD/
+    Папка BlackHoleHub_Macros_TD/
         Player/Settings.json   настройки скрипта
         Player/Player.json     выбранный макрос, AutoPlay
         Macros/<имя>.json      макрос (Actions: Place / Upgrade / Target / Sell / Skip / Vote ...)
@@ -10,8 +10,6 @@
 
     ПК:      F8 = запись старт/стоп, F5 = запуск/стоп макроса
     Телефон: кнопки Record / Play
-
-    Для Auto Execute: SELF_URL (raw-ссылка на этот файл) ИЛИ файл MacrosBHL_LTTD/BlackHoleHub_LTTD.lua
 ]]
 
 local SELF_URL = "https://raw.githubusercontent.com/ArtCommunityExploitRB/BlackHoleHub_LTTD/refs/heads/main/BlackHoleHub_LTTD.lua"
@@ -53,7 +51,7 @@ end
 ---------------------------------------------------------------------
 -- Файлы
 ---------------------------------------------------------------------
-local ROOT          = "MacrosBHL_LTTD"
+local ROOT          = "BlackHoleHub_Macros_TD"
 local PLAYER_DIR    = ROOT .. "/Player"
 local MACROS_DIR    = ROOT .. "/Macros"
 local SETTINGS_FILE = PLAYER_DIR .. "/Settings.json"
@@ -102,7 +100,6 @@ local pcfg = mergeDefaults(readJson(PLAYER_FILE, {}), {
     autoPlay      = false,
 })
 
--- Немедленная запись (без задержки) — для критичных настроек
 local function saveNow()
     if not FS_OK then return end
     writeJson(SETTINGS_FILE, cfg)
@@ -840,8 +837,6 @@ function Recorder.start()
     hideRayfield()
     showOverlay("REC")
 
-    -- Начальное состояние (только для сравнения — НЕ пишем Move в макрос,
-    -- чтобы при повторе не телепортировало на стартовую позицию)
     local char = LocalPlayer.Character
     local hrp = char and char:FindFirstChild("HumanoidRootPart")
     if hrp then
@@ -928,8 +923,6 @@ function Recorder.finish(byUi)
     Recorder.actions = {}
 end
 
--- Heartbeat: пишем Move ТОЛЬКО при реальном сдвиге > 3 стадов (для лога).
--- В таймлайн Move не попадает, поэтому при повторе никто никуда не телепортится.
 track(RunService.Heartbeat:Connect(function()
     if not Recorder.active then return end
     local char = LocalPlayer.Character
@@ -1110,8 +1103,6 @@ function Replay.stop(silent)
     end
     prevCamType, prevFov = nil, nil
 
-    -- Персонаж остаётся на месте: во время повтора мы его НЕ двигаем,
-    -- поэтому и возвращать/телепортить обратно нечего
     local char = LocalPlayer.Character
     local hrp = char and char:FindFirstChild("HumanoidRootPart")
     if hrp then
@@ -1199,7 +1190,6 @@ local function autoCalibrate()
     end
 end
 
--- ВАЖНО: Move здесь НЕ обрабатывается — при повторе мы не двигаем персонажа
 local function buildTimeline(actions, remoteMode)
     local tl, n = {}, 0
     local function push(t, f, a)
@@ -1224,7 +1214,6 @@ local function buildTimeline(actions, remoteMode)
                 push(t + math.max(a.Hold or 0.08, 0.04), "ClickUp", a)
             end
         end
-        -- Move / Wave / State / Money / Unit* — лог, не исполняется
     end
     table.sort(tl, function(x, y)
         if x.t ~= y.t then return x.t < y.t end
@@ -1319,10 +1308,7 @@ function Replay.start(name)
         return
     end
 
-    if not IN_GAME then
-        notify("Macros", "Ты не в игре — запусти в игре", 4)
-        return
-    end
+    -- запуск разрешён в любом месте (лобби/матч)
 
     local remoteMode = (cfg.clickMode == "Remote")
     if remoteMode then
@@ -1494,25 +1480,28 @@ end
 track(LocalPlayer.OnTeleport:Connect(function()
     if Recorder.active then Recorder.stop(false, true) end
     if Replay.playing then Replay.stop(true) end
-    saveNow()  -- критично: сохраняем настройки ДО телепорта
+    saveNow()
     if cfg.autoExecute then queueSelf(false) end
 end))
 if cfg.autoExecute then task.defer(queueSelf, false) end
 
 ---------------------------------------------------------------------
--- AutoPlay every match
+-- AutoPlay every match (запуск в любом месте: лобби и матч)
 ---------------------------------------------------------------------
-if IN_GAME and pcfg.autoPlay and pcfg.selectedMacro ~= "" then
+if pcfg.autoPlay and pcfg.selectedMacro ~= "" then
     task.spawn(function()
-        local okWarn = pcall(function()
-            warn(("[BHL] AutoPlay: ожидание персонажа и MatchData, макрос «%s»"):format(pcfg.selectedMacro))
+        pcall(function()
+            warn(("[BHL] AutoPlay: ожидание персонажа, макрос «%s»"):format(pcfg.selectedMacro))
         end)
 
         if not LocalPlayer.Character then
             LocalPlayer.CharacterAdded:Wait()
         end
         LocalPlayer.Character:WaitForChild("HumanoidRootPart", 10)
-        ReplicatedStorage:WaitForChild("MatchData", 15)
+        -- MatchData в лобби может не быть — не блокируем запуск
+        if not ReplicatedStorage:FindFirstChild("MatchData") then
+            ReplicatedStorage:WaitForChild("MatchData", 8)
+        end
 
         task.wait(5)
 
@@ -1652,7 +1641,7 @@ task.spawn(function()
                 o = optName(o)
                 if o and o ~= NO_MACRO then
                     pcfg.selectedMacro = o
-                    saveNow()  -- сразу: иначе AutoPlay может прочитать старый файл
+                    saveNow()
                 end
             end,
         })
