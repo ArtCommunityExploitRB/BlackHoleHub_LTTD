@@ -95,6 +95,8 @@ local cfg = mergeDefaults(readJson(SETTINGS_FILE, {}), {
     autoExecute  = false,
     clickMode    = "Roblox", -- "Roblox" (внутри игры) | "Human" (реальный курсор ПК)
     clickOffsetY = 0,
+    recordRemote = true,  -- писать вызовы сервера (Remote) при записи
+    showMarkers  = true,  -- точки кликов на экране (зелёная = запись, красная = повтор)
 })
 local pcfg = mergeDefaults(readJson(PLAYER_FILE, {}), {
     selectedMacro = "",
@@ -316,7 +318,7 @@ local function guiTargetAt(x, y)
             for _, o in ipairs(list) do
                 local sg = o:FindFirstAncestorOfClass("ScreenGui")
                 local sz = o.AbsoluteSize
-                if sg and sg.IgnoreGuiInset == ignore and sz.X > 0 and sz.Y > 0
+                if sg and sg.Name ~= "BHL_Marker" and sg.IgnoreGuiInset == ignore and sz.X > 0 and sz.Y > 0
                     and sz.X < vp.X * 0.6 and sz.Y < vp.Y * 0.6 and meaningful(o) then
                     local area = sz.X * sz.Y
                     local item = { o = o, a = area, gy = ignore and y or (y - inset.Y) }
@@ -450,6 +452,34 @@ local function sendWheel(pos, d)
     end
 end
 
+local markerGui
+local function marker(pos, color)
+    if not cfg.showMarkers or not pos then return end
+    pcall(function()
+        if not markerGui or not markerGui.Parent then
+            markerGui = Instance.new("ScreenGui")
+            markerGui.Name = "BHL_Marker"
+            markerGui.IgnoreGuiInset = true
+            markerGui.ResetOnSpawn = false
+            markerGui.DisplayOrder = 2147483000
+            markerGui.Parent = PlayerGui
+        end
+        local f = Instance.new("Frame")
+        f.Size = UDim2.fromOffset(16, 16)
+        f.AnchorPoint = Vector2.new(0.5, 0.5)
+        f.Position = UDim2.fromOffset(pos.X, pos.Y)
+        f.BackgroundColor3 = color
+        f.BorderSizePixel = 0
+        f.Active = false
+        pcall(function() f.Interactable = false end)
+        local c = Instance.new("UICorner")
+        c.CornerRadius = UDim.new(1, 0)
+        c.Parent = f
+        f.Parent = markerGui
+        game:GetService("Debris"):AddItem(f, 0.6)
+    end)
+end
+
 local heldClicks = {}
 
 local function pressDown(a, pos)
@@ -461,6 +491,7 @@ local function pressDown(a, pos)
     if not a._touch then sendMouse(a.Button, true, pos) end
     a._down = true
     heldClicks[a] = true
+    marker(pos, Color3.fromRGB(255, 50, 50))
 end
 
 local function pressUp(a)
@@ -486,7 +517,7 @@ local Recorder = {
     lastMouseT = -1, lastMouseX = -100, lastMouseY = -100,
     conns = {}, waveStart = 0, snapshot = nil,
 }
-local Replay = { playing = false, token = 0, sameView = false, cross = false }
+local Replay = { playing = false, token = 0, sameView = false, cross = false, cal = Vector2.new(0, 0) }
 
 local function nowSec() return math.floor((os.clock() - Recorder.t0) * 1000 + 0.5) / 1000 end
 
@@ -628,6 +659,172 @@ local function hookRecorderSources()
     Recorder.snapshot = snap
 end
 
+---------------------------------------------------------------------
+-- Remote: запись вызовов сервера (точнее кликов — не зависит от экрана)
+---------------------------------------------------------------------
+local function instPath(inst)
+    local p, cur = {}, inst
+    while cur and cur ~= game do
+        local n = cur.Name
+        if n == LocalPlayer.Name then n = "%LP%" end
+        table.insert(p, 1, n)
+        cur = cur.Parent
+    end
+    if cur ~= game then return nil end
+    return p
+end
+
+local function resolvePath(p)
+    local cur = game
+    for _, n in ipairs(p) do
+        if n == "%LP%" then n = LocalPlayer.Name end
+        cur = cur and cur:FindFirstChild(n)
+        if not cur then return nil end
+    end
+    return cur
+end
+
+local function unitModelOf(inst)
+    local troops = workspace:FindFirstChild("Troops")
+    if not troops then return nil end
+    local cur = inst
+    while cur and cur ~= workspace do
+        if cur.Parent == troops then return cur end
+        cur = cur.Parent
+    end
+    return nil
+end
+
+local function findUnit(name, pos)
+    local troops = workspace:FindFirstChild("Troops")
+    if not troops then return nil end
+    local want = Vector3.new(pos[1], pos[2], pos[3])
+    local best, bestD
+    for _, m in ipairs(troops:GetChildren()) do
+        local okp, pv = pcall(function() return m:GetPivot().Position end)
+        if okp then
+            local d = (pv - want).Magnitude
+            if d < 8 and (not bestD or d < bestD) and (not name or m.Name == name) then
+                best, bestD = m, d
+            end
+        end
+    end
+    return best
+end
+
+local function ser(v, depth)
+    depth = depth or 0
+    if depth > 6 then return { t = "nil" } end
+    local ty = typeof(v)
+    if ty == "nil" then return { t = "nil" }
+    elseif ty == "boolean" or ty == "string" then return v
+    elseif ty == "number" then
+        if v ~= v or v == math.huge or v == -math.huge then return { t = "num", v = tostring(v) } end
+        return v
+    elseif ty == "Vector3" then return { t = "v3", v = { v.X, v.Y, v.Z } }
+    elseif ty == "Vector2" then return { t = "v2", v = { v.X, v.Y } }
+    elseif ty == "CFrame" then return { t = "cf", v = { v:GetComponents() } }
+    elseif ty == "Color3" then return { t = "c3", v = { v.R, v.G, v.B } }
+    elseif ty == "EnumItem" then return { t = "en", v = tostring(v) }
+    elseif ty == "Instance" then
+        if v == LocalPlayer then return { t = "lp" } end
+        local u = unitModelOf(v)
+        if u == v then
+            local pv = u:GetPivot().Position
+            return { t = "unit", key = unitKeyFor(u), name = u.Name, pos = { r3(pv.X), r3(pv.Y), r3(pv.Z) } }
+        end
+        return { t = "inst", p = instPath(v), n = v.Name }
+    elseif ty == "table" then
+        local n = #v
+        local arr, hash = {}, nil
+        for i = 1, n do arr[i] = ser(v[i], depth + 1) end
+        for k, val in pairs(v) do
+            if not (type(k) == "number" and k >= 1 and k <= n and math.floor(k) == k) then
+                hash = hash or {}
+                hash[#hash + 1] = { ser(k, depth + 1), ser(val, depth + 1) }
+            end
+        end
+        return { t = "tbl", n = n, a = arr, h = hash }
+    end
+    return { t = "unsup", ty = ty }
+end
+
+local function deser(v)
+    if type(v) ~= "table" then return v end
+    local t = v.t
+    if t == "nil" or t == "unsup" then return nil
+    elseif t == "num" then return tonumber(v.v)
+    elseif t == "v3" then return Vector3.new(v.v[1], v.v[2], v.v[3])
+    elseif t == "v2" then return Vector2.new(v.v[1], v.v[2])
+    elseif t == "cf" then return CFrame.new(unpack(v.v))
+    elseif t == "c3" then return Color3.new(v.v[1], v.v[2], v.v[3])
+    elseif t == "en" then
+        local en, item = tostring(v.v):match("^Enum%.([^%.]+)%.(.+)$")
+        local ok, res = pcall(function() return Enum[en][item] end)
+        return ok and res or nil
+    elseif t == "lp" then return LocalPlayer
+    elseif t == "unit" then return findUnit(v.name, v.pos)
+    elseif t == "inst" then return v.p and resolvePath(v.p) or nil
+    elseif t == "tbl" then
+        local out = {}
+        for i = 1, (v.n or #v.a) do out[i] = deser(v.a[i]) end
+        if v.h then
+            for _, kv in ipairs(v.h) do
+                local k = deser(kv[1])
+                if k ~= nil then out[k] = deser(kv[2]) end
+            end
+        end
+        return out
+    end
+    return nil
+end
+
+local function isExcludedRemotePath(path)
+    for _, seg in ipairs(path) do
+        local sg = tostring(seg)
+        if sg:find("Test Remotes", 1, true) or sg == "CmdrClient" or sg == "AdminTools" then return true end
+    end
+    return false
+end
+
+-- логгер вызывается из хука (ставится один раз за сессию, ТОЛЬКО при первой записи)
+genv.BHL_RemoteLogger = function(remote, method, ...)
+    if not Recorder.active then return end
+    local packed = table.pack(...)
+    pcall(function()
+        if typeof(remote) ~= "Instance" then return end
+        local cn = remote.ClassName
+        if cn ~= "RemoteEvent" and cn ~= "RemoteFunction" and cn ~= "UnreliableRemoteEvent" then return end
+        local path = instPath(remote)
+        if not path or isExcludedRemotePath(path) then return end
+        local args = {}
+        for i = 1, packed.n do args[i] = ser(packed[i]) end
+        addAction({ Kind = "Remote", Remote = path, Method = method, N = packed.n, Args = args })
+    end)
+end
+
+local HOOK_OK = false
+local function installHook()
+    if genv.BHL_HookInstalled then HOOK_OK = true return true end
+    if not (hookmetamethod and getnamecallmethod and newcclosure and checkcaller) then return false end
+    local ok = pcall(function()
+        local old
+        old = hookmetamethod(game, "__namecall", newcclosure(function(self, ...)
+            local m = getnamecallmethod()
+            if (m == "FireServer" or m == "InvokeServer") and not checkcaller() then
+                local lg = genv.BHL_RemoteLogger
+                if lg then
+                    lg(self, m, ...)
+                    if setnamecallmethod then setnamecallmethod(m) end
+                end
+            end
+            return old(self, ...)
+        end))
+    end)
+    if ok then genv.BHL_HookInstalled = true HOOK_OK = true end
+    return ok
+end
+
 function Recorder.start()
     if Recorder.active or Recorder.starting then return end
     if Replay.playing then notify("Запись", "Сначала останови макрос", 3) return end
@@ -642,6 +839,7 @@ function Recorder.start()
     Recorder.lastWorld, Recorder.lastMove, Recorder.lastCam, Recorder.lastFov = nil, nil, nil, nil
     Recorder.lastMouseT, Recorder.lastMouseX, Recorder.lastMouseY = -1, -100, -100
     Recorder.conns = {}
+    if cfg.recordRemote then pcall(installHook) end
     Recorder.t0 = os.clock()
     Recorder.name = name
     Recorder.active = true
@@ -788,6 +986,7 @@ local function onInput(input, down, gp)
         end
         addAction(a)
         Recorder.pendClick[b] = a
+        marker(Vector2.new(p.x, p.y), Color3.fromRGB(0, 255, 80))
         if a.Kind == "Upgrade" or a.Kind == "Sell" then
             task.delay(0.5, function()
                 local m = getMoney()
@@ -923,8 +1122,32 @@ local function resolveClick(a)
     return nil
 end
 
+-- Самопроверка: куда реально попадает виртуальный курсор.
+-- Если ввод смещён относительно координат записи — смещение запоминается и добавляется к кликам.
+local function autoCalibrate()
+    Replay.cal = Vector2.new(0, 0)
+    if not VIM or humanMode() or not pcMode() then return end
+    local vp = viewport()
+    local pts = {
+        Vector2.new(vp.X * 0.5, vp.Y * 0.5),
+        Vector2.new(vp.X * 0.3, vp.Y * 0.35),
+        Vector2.new(vp.X * 0.7, vp.Y * 0.6),
+    }
+    local d = {}
+    for _, pt in ipairs(pts) do
+        pcall(function() VIM:SendMouseMoveEvent(pt.X, pt.Y, game) end)
+        task.wait(0.08)
+        d[#d + 1] = pt - UIS:GetMouseLocation()
+    end
+    local function close(a, b) return (a - b).Magnitude <= 2 end
+    if close(d[1], d[2]) and close(d[2], d[3]) and d[1].Magnitude >= 1 and d[1].Magnitude <= 80 then
+        Replay.cal = d[1]
+        notify("Macros", ("Калибровка кликов: %+d, %+d px"):format(d[1].X, d[1].Y), 3)
+    end
+end
+
 -- Все действия раскладываются в одну временную шкалу (нажатие, удержание, отпускание)
-local function buildTimeline(actions)
+local function buildTimeline(actions, remoteMode)
     local tl, n = {}, 0
     local function push(t, f, a)
         n = n + 1
@@ -932,17 +1155,23 @@ local function buildTimeline(actions)
     end
     for _, a in ipairs(actions) do
         local k, t = a.Kind, (a.Time or 0)
-        if k == "Move" or k == "Camera" or k == "Mouse" or k == "Wheel" then
+        if k == "Move" or k == "Camera" then
             push(t, k, a)
-        elseif k == "Key" then
-            push(t, "KeyDown", a)
-            push(t + math.max(a.Hold or 0.05, 0.03), "KeyUp", a)
-        elseif a.Button then
-            push(math.max(t - LEAD, 0), "ClickMove", a)
-            push(t, "ClickDown", a)
-            push(t + math.max(a.Hold or 0.08, 0.04), "ClickUp", a)
+        elseif k == "Remote" then
+            if remoteMode then push(t, "Remote", a) end
+        elseif not remoteMode then
+            if k == "Mouse" or k == "Wheel" then
+                push(t, k, a)
+            elseif k == "Key" then
+                push(t, "KeyDown", a)
+                push(t + math.max(a.Hold or 0.05, 0.03), "KeyUp", a)
+            elseif a.Button then
+                push(math.max(t - LEAD, 0), "ClickMove", a)
+                push(t, "ClickDown", a)
+                push(t + math.max(a.Hold or 0.08, 0.04), "ClickUp", a)
+            end
         end
-        -- Wave / State / Money / Unit* — это журнал, при запуске не исполняется
+        -- Wave / State / Money / Unit* — журнал, при запуске не исполняется
     end
     table.sort(tl, function(x, y)
         if x.t ~= y.t then return x.t < y.t end
@@ -954,6 +1183,20 @@ end
 local function keyOf(a)
     local ok, kc = pcall(function() return Enum.KeyCode[a.Key] end)
     return ok and kc or nil
+end
+
+local function fireRemote(a)
+    if type(a.Remote) ~= "table" or isExcludedRemotePath(a.Remote) then return end
+    local remote = resolvePath(a.Remote)
+    if not remote then return end
+    local args = {}
+    local n = a.N or #a.Args
+    for i = 1, n do args[i] = deser(a.Args[i]) end
+    if a.Method == "InvokeServer" then
+        task.spawn(function() pcall(function() remote:InvokeServer(unpack(args, 1, n)) end) end)
+    else
+        pcall(function() remote:FireServer(unpack(args, 1, n)) end)
+    end
 end
 
 local function runEntry(e)
@@ -969,10 +1212,12 @@ local function runEntry(e)
             cam.CFrame = CFrame.new(unpack(a.CFrame))
             if a.Fov then cam.FieldOfView = a.Fov end
         end
+    elseif f == "Remote" then
+        fireRemote(a)
     elseif f == "Mouse" then
-        if pcMode() and not Replay.cross then sendMove(toScreen(a.Rx, a.Ry)) end
+        if pcMode() and not Replay.cross then sendMove(toScreen(a.Rx, a.Ry) + Replay.cal) end
     elseif f == "Wheel" then
-        if not Replay.cross then sendWheel(toScreen(a.Rx or 0.5, a.Ry or 0.5), a.Dir or 0) end
+        if not Replay.cross then sendWheel(toScreen(a.Rx or 0.5, a.Ry or 0.5) + Replay.cal, a.Dir or 0) end
     elseif f == "KeyDown" then
         local kc = keyOf(a)
         if kc then heldKeys[kc] = true sendKey(kc, true) end
@@ -981,10 +1226,15 @@ local function runEntry(e)
         if kc then sendKey(kc, false) heldKeys[kc] = nil end
     elseif f == "ClickMove" then
         local pos = resolveClick(a)
+        if pos then pos = pos + Replay.cal end
         a._pos = pos
         if pos and pcMode() then sendMove(pos) end
     elseif f == "ClickDown" then
-        local pos = a._pos or resolveClick(a)
+        local pos = a._pos
+        if not pos then
+            pos = resolveClick(a)
+            if pos then pos = pos + Replay.cal end
+        end
         if pos then a._pos = pos pressDown(a, pos) end
     elseif f == "ClickUp" then
         pressUp(a)
@@ -998,7 +1248,17 @@ function Replay.start(name)
     if not macro or type(macro.Actions) ~= "table" or #macro.Actions == 0 then
         notify("Macros", "Макрос пуст или в старом формате — запиши заново", 4) return
     end
-    if not VIM and not humanMode() then
+
+    local remoteMode = (cfg.clickMode == "Remote")
+    if remoteMode then
+        local has = false
+        for _, a in ipairs(macro.Actions) do if a.Kind == "Remote" then has = true break end end
+        if not has then
+            notify("Macros", "В макросе нет Remote-действий — запускаю кликами", 4)
+            remoteMode = false
+        end
+    end
+    if not remoteMode and not VIM and not humanMode() then
         notify("Macros", "Нет способа ввода (VirtualInputManager)", 4) return
     end
 
@@ -1006,40 +1266,46 @@ function Replay.start(name)
     local mv = macro.Viewport
     Replay.sameView = (mv and math.abs((mv.X or 0) - vp.X) <= 2 and math.abs((mv.Y or 0) - vp.Y) <= 2) and true or false
     Replay.cross = (macro.Device ~= nil and macro.Device ~= (pcMode() and "PC" or "Mobile"))
+    Replay.cal = Vector2.new(0, 0)
 
-    local tl = buildTimeline(macro.Actions)
+    local tl = buildTimeline(macro.Actions, remoteMode)
     if #tl == 0 then notify("Macros", "В макросе нет исполняемых действий", 3) return end
 
     Replay.playing = true
     Replay.token = Replay.token + 1
+    local myToken = Replay.token
     local cam = workspace.CurrentCamera
     prevCamType = cam and cam.CameraType
     prevFov = cam and cam.FieldOfView
+    notify("Macros", ("▶ «%s» — %d действий, %.0f сек (%s)"):format(name, #macro.Actions, tl[#tl].t, remoteMode and "Remote" or "клики"), 3)
 
-    local i, lastStatus = 1, 0
-    local startClock = os.clock()
-    notify("Macros", ("▶ «%s» — %d действий, %.0f сек"):format(name, #macro.Actions, tl[#tl].t), 3)
+    task.spawn(function()
+        if not remoteMode then autoCalibrate() end
+        if not Replay.playing or Replay.token ~= myToken or not State.Alive then return end
 
-    Replay.conn = RunService.Heartbeat:Connect(function()
-        if not Replay.playing then return end
-        local now = os.clock() - startClock
-        local e = tl[i]
-        while e and e.t <= now do
-            local ok, err = pcall(runEntry, e)
-            if not ok then warn("[BHL] action error:", err) end
-            i = i + 1
-            e = tl[i]
-        end
-        if not e then
-            Replay.stop(true)
-            notify("Macros", "✔ Готово", 3)
-            setStatus("Готово: " .. name)
-            return
-        end
-        if os.clock() - lastStatus > 0.5 then
-            lastStatus = os.clock()
-            setStatus(("▶ %d/%d | %.0f с | волна %d"):format(i - 1, #tl, now, curWave()))
-        end
+        local i, lastStatus = 1, 0
+        local startClock = os.clock()
+        Replay.conn = RunService.Heartbeat:Connect(function()
+            if not Replay.playing or Replay.token ~= myToken then return end
+            local now = os.clock() - startClock
+            local e = tl[i]
+            while e and e.t <= now do
+                local ok, err = pcall(runEntry, e)
+                if not ok then warn("[BHL] action error:", err) end
+                i = i + 1
+                e = tl[i]
+            end
+            if not e then
+                Replay.stop(true)
+                notify("Macros", "✔ Готово", 3)
+                setStatus("Готово: " .. name)
+                return
+            end
+            if os.clock() - lastStatus > 0.5 then
+                lastStatus = os.clock()
+                setStatus(("▶ %d/%d | %.0f с | волна %d"):format(i - 1, #tl, now, curWave()))
+            end
+        end)
     end)
 end
 
@@ -1296,8 +1562,8 @@ task.spawn(function()
         end,
     })
     MacrosTab:CreateDropdown({
-        Name = "Click Mode",
-        Options = { "Roblox", "Human" }, CurrentOption = { cfg.clickMode == "Human" and "Human" or "Roblox" },
+        Name = "Click Mode (Roblox / Human / Remote)",
+        Options = { "Roblox", "Human", "Remote" }, CurrentOption = { cfg.clickMode },
         MultipleOptions = false,
         Callback = function(o)
             local m = optName(o)
@@ -1307,6 +1573,7 @@ task.spawn(function()
             else
                 cfg.clickMode = m
                 if m == "Human" then notify("Click", "Human: Roblox в полноэкранном режиме (F11)", 4) end
+                if m == "Remote" then notify("Click", "Remote: повтор вызовов сервера (макрос должен быть записан с Record Remotes)", 5) end
             end
             saveAll()
         end,
@@ -1329,6 +1596,14 @@ task.spawn(function()
     SettingsTab:CreateToggle({
         Name = "Anti AFK", CurrentValue = cfg.antiAfk,
         Callback = function(v) cfg.antiAfk = v saveAll() end,
+    })
+    SettingsTab:CreateToggle({
+        Name = "Record Remotes (вызовы сервера)", CurrentValue = cfg.recordRemote,
+        Callback = function(v) cfg.recordRemote = v saveAll() end,
+    })
+    SettingsTab:CreateToggle({
+        Name = "Click markers (точки кликов)", CurrentValue = cfg.showMarkers,
+        Callback = function(v) cfg.showMarkers = v saveAll() end,
     })
     SettingsTab:CreateSlider({
         Name = "Калибровка Y кликов (px)", Range = { -60, 60 }, Increment = 1, Suffix = " px",
