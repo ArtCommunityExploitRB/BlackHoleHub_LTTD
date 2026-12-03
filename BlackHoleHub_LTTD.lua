@@ -46,7 +46,6 @@ local GAME_PLACE  = 131703399727686
 local LOBBY_PLACE = 93712201161812
 local IN_GAME     = (game.PlaceId == GAME_PLACE)
 
--- Устройство определяется автоматически
 local function pcMode()
     return not (UIS.TouchEnabled and not UIS.KeyboardEnabled)
 end
@@ -93,15 +92,22 @@ local NO_MACRO = "(нет макросов)"
 local cfg = mergeDefaults(readJson(SETTINGS_FILE, {}), {
     antiAfk      = true,
     autoExecute  = false,
-    clickMode    = "Roblox", -- "Roblox" (внутри игры) | "Human" (реальный курсор ПК)
+    clickMode    = "Roblox",
     clickOffsetY = 0,
-    recordRemote = true,  -- писать вызовы сервера (Remote) при записи
-    showMarkers  = true,  -- точки кликов на экране (зелёная = запись, красная = повтор)
+    recordRemote = true,
+    showMarkers  = true,
 })
 local pcfg = mergeDefaults(readJson(PLAYER_FILE, {}), {
     selectedMacro = "",
     autoPlay      = false,
 })
+
+-- Немедленная запись (без задержки) — для критичных настроек
+local function saveNow()
+    if not FS_OK then return end
+    writeJson(SETTINGS_FILE, cfg)
+    writeJson(PLAYER_FILE, pcfg)
+end
 
 local saveQueued = false
 local function saveAll()
@@ -109,15 +115,14 @@ local function saveAll()
     saveQueued = true
     task.delay(0.4, function()
         saveQueued = false
-        writeJson(SETTINGS_FILE, cfg)
-        writeJson(PLAYER_FILE, pcfg)
+        saveNow()
     end)
 end
 
 ---------------------------------------------------------------------
 -- Утилиты
 ---------------------------------------------------------------------
-local Rayfield -- загружается позже, в потоке интерфейса
+local Rayfield
 local function notify(title, content, duration)
     if not Rayfield then return end
     pcall(function()
@@ -156,7 +161,6 @@ local function isShown(obj)
     return true
 end
 
--- точка внутри GUI-объекта (ox, oy от 0 до 1) в координатах экрана
 local function guiPoint(obj, ox, oy)
     local ap, sz = obj.AbsolutePosition, obj.AbsoluteSize
     local pos = Vector2.new(ap.X + sz.X * ox, ap.Y + sz.Y * oy)
@@ -201,7 +205,6 @@ local function resolveFrom(root, path)
     return cur
 end
 
--- Деньги из Match.MoneyFrame.GameMoney ("$1,234", "$1.2K" ...)
 local function getMoney()
     local lbl = resolveFrom(PlayerGui, { "Match", "MoneyFrame", "GameMoney" })
     if not lbl or not lbl:IsA("TextLabel") then return nil end
@@ -246,7 +249,6 @@ local function saveMacro(name, data)
     local ok, json = pcall(function() return HttpService:JSONEncode(data) end)
     if not ok then return false end
     local path = macroPath(name)
-    -- .bak = предыдущая версия файла (если была), иначе копия текущей
     local bak = json
     if isfile(path) then
         local okr, old = pcall(readfile, path)
@@ -282,7 +284,7 @@ local function createMacro(name)
 end
 
 ---------------------------------------------------------------------
--- Поиск целей клика: GUI-кнопка / точка в мире / юнит
+-- Поиск целей клика
 ---------------------------------------------------------------------
 local rayParams = RaycastParams.new()
 rayParams.FilterType = Enum.RaycastFilterType.Exclude
@@ -297,7 +299,6 @@ local function guiPathOf(obj)
     return p
 end
 
--- реальные элементы интерфейса, а не прозрачные контейнеры
 local function meaningful(o)
     if o:IsA("GuiButton") then return true end
     if o:IsA("TextLabel") then return o.Text ~= "" end
@@ -305,7 +306,6 @@ local function meaningful(o)
     return o.BackgroundTransparency < 1
 end
 
--- возвращает путь к самому «точному» элементу под курсором и смещение внутри него
 local function guiTargetAt(x, y)
     local vp = viewport()
     local inset = GuiService:GetGuiInset()
@@ -370,7 +370,6 @@ local function worldInfo(x, y)
     return ok and res or nil
 end
 
--- Вид действия по GUI-элементу
 local function classifyGui(path)
     local s = table.concat(path, "/")
     if s:find("SkipWave") then return "Skip" end
@@ -386,7 +385,7 @@ local function classifyGui(path)
 end
 
 ---------------------------------------------------------------------
--- Ввод (воспроизведение): Roblox / Human / Touch
+-- Ввод
 ---------------------------------------------------------------------
 local HUMAN_OK = (mousemoveabs and mouse1press and mouse1release) and true or false
 local function humanMode()
@@ -522,12 +521,11 @@ local Replay = { playing = false, token = 0, sameView = false, cross = false, ca
 
 local function nowSec() return math.floor((os.clock() - Recorder.t0) * 1000 + 0.5) / 1000 end
 
--- light = true: только Time (Move / Camera / Mouse / State). Иначе + Wave, WaveTime, Money
 local function addAction(a, light)
     a.Time = nowSec()
     if not light then
         a.Wave = curWave()
-        a.WaveTime = r3(os.clock() - Recorder.waveStart) -- секунда внутри текущей волны
+        a.WaveTime = r3(os.clock() - Recorder.waveStart)
         local m = getMoney()
         if m then a.Money = m end
     end
@@ -545,7 +543,6 @@ local function unitKeyFor(model)
     return k
 end
 
--- Rayfield: ищем окно где бы оно ни лежало (gethui / CoreGui / PlayerGui)
 local rfGui
 local function findRayfield()
     if rfGui and rfGui.Parent then return rfGui end
@@ -568,7 +565,6 @@ local function findRayfield()
     return nil
 end
 
--- Скрываем Rayfield на время записи / воспроизведения и возвращаем после
 local rfPrev
 local function hideRayfield()
     local g = findRayfield()
@@ -580,8 +576,6 @@ local function restoreRayfield()
     rfPrev = nil
 end
 
--- Плашка «● REC» / «▶ PLAY» — наша собственная, кликабельна как «Стоп» (нужна на телефоне).
--- Клики по ней не записываются.
 local recGui, recBtn
 local function hideRecOverlay()
     pcall(function() if recGui then recGui:Destroy() end end)
@@ -639,7 +633,6 @@ local function overRec(x, y)
     return x >= ap.X - 4 and x <= ap.X + sz.X + 4 and y >= ap.Y - 4 and y <= ap.Y + sz.Y + 4
 end
 
--- клик по нашей плашке или по открытому окну Rayfield
 local function overUI(x, y)
     if overRec(x, y) then return true end
     local g = findRayfield()
@@ -658,7 +651,7 @@ local function overUI(x, y)
 end
 
 ---------------------------------------------------------------------
--- Remote: запись вызовов сервера (точнее кликов — не зависит от экрана)
+-- Remote
 ---------------------------------------------------------------------
 local function instPath(inst)
     local p, cur = {}, inst
@@ -785,7 +778,6 @@ local function isExcludedRemotePath(path)
     return false
 end
 
--- логгер вызывается из хука (ставится один раз за сессию, ТОЛЬКО при первой записи)
 genv.BHL_RemoteLogger = function(remote, method, ...)
     if not Recorder.active then return end
     local packed = table.pack(...)
@@ -836,7 +828,8 @@ function Recorder.start()
 
     Recorder.actions, Recorder.pendClick, Recorder.pendKey = {}, {}, {}
     Recorder.unitKey, Recorder.nextKey, Recorder.selectedKey = {}, 0, nil
-    Recorder.lastWorld, Recorder.lastMove, Recorder.lastCam, Recorder.lastFov = nil, nil, nil, nil
+    Recorder.lastWorld, Recorder.lastCam, Recorder.lastFov = nil, nil, nil
+    Recorder.lastMove = nil
     Recorder.lastMouseT, Recorder.lastMouseX, Recorder.lastMouseY = -1, -100, -100
     Recorder.conns = {}
     Recorder.seen, Recorder.skipped = 0, { ui = 0, touch = 0, err = 0 }
@@ -844,16 +837,15 @@ function Recorder.start()
     Recorder.t0 = os.clock()
     Recorder.name = name
     Recorder.active = true
-    -- окно Rayfield скрываем на время записи, чтобы клики по нему не попали в макрос
     hideRayfield()
     showOverlay("REC")
-    hookRecorderSources()
 
+    -- Начальное состояние (только для сравнения — НЕ пишем Move в макрос,
+    -- чтобы при повторе не телепортировало на стартовую позицию)
     local char = LocalPlayer.Character
     local hrp = char and char:FindFirstChild("HumanoidRootPart")
     if hrp then
         Recorder.lastMove = comps12(hrp.CFrame)
-        addAction({ Kind = "Move", CFrame = Recorder.lastMove }, true)
     end
     local cam = workspace.CurrentCamera
     if cam then
@@ -864,9 +856,6 @@ function Recorder.start()
     setStatus("● Запись: " .. name)
 end
 
--- Стоп: запись выключается СРАЗУ, а тяжёлое сохранение идёт в фоне.
--- Пока идёт сохранение (и ещё пару секунд после) новая запись не стартует —
--- раньше повторное нажатие F8 во время «зависания» запускало запись заново.
 function Recorder.stop(byUi, sync)
     if not Recorder.active then return end
     Recorder.active = false
@@ -877,7 +866,7 @@ function Recorder.stop(byUi, sync)
     Recorder.endT = nowSec()
     for _, c in ipairs(Recorder.conns or {}) do pcall(function() c:Disconnect() end) end
     Recorder.conns = {}
-    if sync then -- телепорт: сохраняем сразу, фоновый поток может не успеть
+    if sync then
         pcall(Recorder.finish, byUi)
         Recorder.saving = false
         return
@@ -899,14 +888,12 @@ end
 function Recorder.finish(byUi)
     local endT = Recorder.endT or nowSec()
 
-    -- закрываем незавершённые нажатия
     for _, a in pairs(Recorder.pendClick) do a.Hold = r3(math.max(endT - a.Time, 0.05)) end
     for _, a in pairs(Recorder.pendKey) do a.Hold = r3(math.max(endT - a.Time, 0.05)) end
     Recorder.pendClick, Recorder.pendKey = {}, {}
 
     local actions = Recorder.actions
     if byUi then
-        -- вырезаем клик по кнопке «Record» (последние 0.6 сек)
         local clean = {}
         for _, a in ipairs(actions) do
             if not (a.Button and a.Time >= endT - 0.6) then clean[#clean + 1] = a end
@@ -941,7 +928,8 @@ function Recorder.finish(byUi)
     Recorder.actions = {}
 end
 
--- каждый кадр: движение, камера (позиция + FOV)
+-- Heartbeat: пишем Move ТОЛЬКО при реальном сдвиге > 3 стадов (для лога).
+-- В таймлайн Move не попадает, поэтому при повторе никто никуда не телепортится.
 track(RunService.Heartbeat:Connect(function()
     if not Recorder.active then return end
     local char = LocalPlayer.Character
@@ -949,8 +937,16 @@ track(RunService.Heartbeat:Connect(function()
     if hrp then
         local c = comps12(hrp.CFrame)
         if not sameComps(c, Recorder.lastMove) then
-            Recorder.lastMove = c
-            addAction({ Kind = "Move", CFrame = c }, true)
+            if Recorder.lastMove then
+                local px, py, pz = Recorder.lastMove[1], Recorder.lastMove[2], Recorder.lastMove[3]
+                local dx, dy, dz = c[1] - px, c[2] - py, c[3] - pz
+                if math.sqrt(dx * dx + dy * dy + dz * dz) > 3 then
+                    Recorder.lastMove = c
+                    addAction({ Kind = "Move", CFrame = c }, true)
+                end
+            else
+                Recorder.lastMove = c
+            end
         end
     end
     local cam = workspace.CurrentCamera
@@ -970,10 +966,8 @@ local function buttonIndex(ut)
     return nil
 end
 
--- сборка действия-клика (цель: кнопка GUI / юнит / точка в мире)
 local function buildClick(input, ut, b, p, gp)
     local gui, go = guiTargetAt(p.x, p.y)
-    -- тач, который съела игра и не привязан к кнопке (джойстик, прыжок) — пропускаем
     if ut == Enum.UserInputType.Touch and gp and not gui then return false end
 
     local a = { Kind = "Click", Button = b, Hold = 0, Rx = p.rx, Ry = p.ry, X = p.x, Y = p.y }
@@ -1035,7 +1029,6 @@ local function onInput(input, down, gp)
             return
         end
         if not ok or not a then
-            -- ошибка при разборе цели: клик всё равно записываем (по координатам), чтобы ничего не терять
             Recorder.skipped.err = Recorder.skipped.err + 1
             a = { Kind = "Click", Button = b, Hold = 0, Rx = p.rx, Ry = p.ry, X = p.x, Y = p.y }
         end
@@ -1045,7 +1038,7 @@ local function onInput(input, down, gp)
         if a.Kind == "Upgrade" or a.Kind == "Sell" then
             task.delay(0.5, function()
                 local m = getMoney()
-                if m and a.Money then a.Cost = a.Money - m end -- минус = получили деньги
+                if m and a.Money then a.Cost = a.Money - m end
             end)
         end
     else
@@ -1057,8 +1050,6 @@ local function onInput(input, down, gp)
     end
 end
 
--- Юниты: любой новый юнит пишем (UnitAdded), а если он появился сразу после
--- моего клика по земле — этот клик помечается как Place (название, позиция, цена)
 if IN_GAME then
     task.spawn(function()
         local troops = workspace:WaitForChild("Troops", 15)
@@ -1076,8 +1067,6 @@ if IN_GAME then
             pcall(function()
                 local pv = child:GetPivot().Position
                 added.Pos = { r3(pv.X), r3(pv.Y), r3(pv.Z) }
-                added.Attrs, added.Values = snapAttrs(child)
-                if Recorder.active then hookUnit(child) end
                 if placeA then
                     placeA.Kind = "Place"
                     placeA.Name = child.Name
@@ -1099,10 +1088,10 @@ if IN_GAME then
 end
 
 ---------------------------------------------------------------------
--- Воспроизведение: TimeTask — точный планировщик по времени записи
+-- Воспроизведение
 ---------------------------------------------------------------------
 local prevCamType, prevFov
-local LEAD = 0.05 -- курсор приходит в точку за 50 мс до клика
+local LEAD = 0.05
 
 function Replay.stop(silent)
     if not Replay.playing then return end
@@ -1121,17 +1110,16 @@ function Replay.stop(silent)
     end
     prevCamType, prevFov = nil, nil
 
-    -- возвращаем персонажа туда, где он стоял до запуска; скорость обнуляем
+    -- Персонаж остаётся на месте: во время повтора мы его НЕ двигаем,
+    -- поэтому и возвращать/телепортить обратно нечего
     local char = LocalPlayer.Character
     local hrp = char and char:FindFirstChild("HumanoidRootPart")
     if hrp then
         hrp.AssemblyLinearVelocity = Vector3.zero
         hrp.AssemblyAngularVelocity = Vector3.zero
-        if Replay.startCF and not Replay.noMove then hrp.CFrame = Replay.startCF end
     end
     local hum = char and char:FindFirstChildOfClass("Humanoid")
     if cam and hum then pcall(function() cam.CameraSubject = hum end) end
-    Replay.startCF = nil
 
     hideRecOverlay()
     restoreRayfield()
@@ -1139,14 +1127,11 @@ function Replay.stop(silent)
     setStatus("Остановлено")
 end
 
--- Куда кликнуть на ЭТОМ экране
 local function resolveClick(a)
-    -- тот же размер окна: повторяем точку записи
     if Replay.sameView and a.Rx and a.Ry then return toScreen(a.Rx, a.Ry) end
 
     local off = Vector2.new(0, cfg.clickOffsetY or 0)
 
-    -- 1) кнопка интерфейса (Skip / Vote / Upgrade / Target / Slot ...)
     if a.Gui then
         local obj = resolveFrom(PlayerGui, a.Gui)
         if obj and obj:IsA("GuiObject") and isShown(obj) then
@@ -1161,7 +1146,6 @@ local function resolveClick(a)
     local cam = workspace.CurrentCamera
     if not cam then return nil end
 
-    -- 2) юнит: ищем заново рядом с записанной позицией
     if a.UnitPos then
         local troops = workspace:FindFirstChild("Troops")
         if troops then
@@ -1184,7 +1168,6 @@ local function resolveClick(a)
         end
     end
 
-    -- 3) точка в мире (постановка юнита и т.п.)
     if a.Pos then
         local v, on = cam:WorldToViewportPoint(Vector3.new(a.Pos[1], a.Pos[2], a.Pos[3]))
         if on and v.Z > 0 then return Vector2.new(v.X, v.Y) + off end
@@ -1194,8 +1177,6 @@ local function resolveClick(a)
     return nil
 end
 
--- Самопроверка: куда реально попадает виртуальный курсор.
--- Если ввод смещён относительно координат записи — смещение запоминается и добавляется к кликам.
 local function autoCalibrate()
     Replay.cal = Vector2.new(0, 0)
     if not VIM or humanMode() or not pcMode() then return end
@@ -1218,7 +1199,7 @@ local function autoCalibrate()
     end
 end
 
--- Все действия раскладываются в одну временную шкалу (нажатие, удержание, отпускание)
+-- ВАЖНО: Move здесь НЕ обрабатывается — при повторе мы не двигаем персонажа
 local function buildTimeline(actions, remoteMode)
     local tl, n = {}, 0
     local function push(t, f, a)
@@ -1227,7 +1208,7 @@ local function buildTimeline(actions, remoteMode)
     end
     for _, a in ipairs(actions) do
         local k, t = a.Kind, (a.Time or 0)
-        if k == "Move" or k == "Camera" then
+        if k == "Camera" then
             push(t, k, a)
         elseif k == "Remote" then
             if remoteMode then push(t, "Remote", a) end
@@ -1243,7 +1224,7 @@ local function buildTimeline(actions, remoteMode)
                 push(t + math.max(a.Hold or 0.08, 0.04), "ClickUp", a)
             end
         end
-        -- Wave / State / Money / Unit* — журнал, при запуске не исполняется
+        -- Move / Wave / State / Money / Unit* — лог, не исполняется
     end
     table.sort(tl, function(x, y)
         if x.t ~= y.t then return x.t < y.t end
@@ -1271,7 +1252,6 @@ local function fireRemote(a)
     end
 end
 
--- Нажатие кнопки интерфейса событиями (без координат): Down / Up / Click / Activated
 local function fireButton(obj)
     if not firesignal then return false end
     local fired = false
@@ -1284,20 +1264,7 @@ end
 
 local function runEntry(e)
     local a, f = e.a, e.f
-    if f == "Move" then
-        if Replay.noMove then return end
-        local char = LocalPlayer.Character
-        local hrp = char and char:FindFirstChild("HumanoidRootPart")
-        if hrp and a.CFrame then
-            local cf = CFrame.new(unpack(a.CFrame))
-            -- не телепортируем в пустоту / под карту
-            if cf.Position.Y < workspace.FallenPartsDestroyHeight + 30 then return end
-            hrp.CFrame = cf
-            -- гасим скорость: иначе гравитация копится между кадрами и персонаж улетает/проваливается
-            hrp.AssemblyLinearVelocity = Vector3.zero
-            hrp.AssemblyAngularVelocity = Vector3.zero
-        end
-    elseif f == "Camera" then
+    if f == "Camera" then
         local cam = workspace.CurrentCamera
         if cam and a.CFrame then
             if cam.CameraType ~= Enum.CameraType.Scriptable then cam.CameraType = Enum.CameraType.Scriptable end
@@ -1323,7 +1290,6 @@ local function runEntry(e)
         a._pos = pos
         if pos and pcMode() then sendMove(pos) end
     elseif f == "ClickDown" then
-        -- режим Signal: кнопки интерфейса жмём событиями, остальное — как обычно
         if cfg.clickMode == "Signal" and a.Gui and a.Button == 1 then
             local obj = resolveFrom(PlayerGui, a.Gui)
             while obj and obj ~= PlayerGui and not obj:IsA("GuiButton") do obj = obj.Parent end
@@ -1348,7 +1314,14 @@ function Replay.start(name)
     if Recorder.active then notify("Macros", "Идёт запись", 3) return end
     local macro = loadMacro(name)
     if not macro or type(macro.Actions) ~= "table" or #macro.Actions == 0 then
-        notify("Macros", "Макрос пуст или в старом формате — запиши заново", 4) return
+        notify("Macros", "Макрос пуст или в старом формате — запиши заново", 4)
+        warn("[BHL] Replay.start: macro empty/missing:", tostring(name))
+        return
+    end
+
+    if not IN_GAME then
+        notify("Macros", "Ты не в игре — запусти в игре", 4)
+        return
     end
 
     local remoteMode = (cfg.clickMode == "Remote")
@@ -1373,17 +1346,12 @@ function Replay.start(name)
     local tl = buildTimeline(macro.Actions, remoteMode)
     if #tl == 0 then notify("Macros", "В макросе нет исполняемых действий", 3) return end
 
-    -- движение отключаем, если макрос записан на другой карте (иначе персонаж окажется за картой / упадёт)
     local mdata = ReplicatedStorage:FindFirstChild("MatchData")
     local mapV = mdata and mdata:FindFirstChild("MapId")
     local curMap = mapV and mapV.Value
-    Replay.noMove = (not IN_GAME) or (macro.Map ~= nil and curMap ~= nil and macro.Map ~= curMap)
-    if Replay.noMove then
-        notify("Macros", ("Движение отключено: карта макроса «%s», сейчас «%s»"):format(tostring(macro.Map), tostring(curMap)), 5)
+    if macro.Map ~= nil and curMap ~= nil and macro.Map ~= curMap then
+        notify("Macros", ("Карта макроса «%s», сейчас «%s» — позиции могут быть неточными"):format(tostring(macro.Map), tostring(curMap)), 5)
     end
-    local ch0 = LocalPlayer.Character
-    local hrp0 = ch0 and ch0:FindFirstChild("HumanoidRootPart")
-    Replay.startCF = hrp0 and hrp0.CFrame or nil
 
     hideRayfield()
     showOverlay("PLAY")
@@ -1399,7 +1367,6 @@ function Replay.start(name)
         if not remoteMode then autoCalibrate() end
         if not Replay.playing or Replay.token ~= myToken or not State.Alive then return end
 
-        -- камера держится принудительно (игровой скрипт камеры не сможет её сдвинуть)
         pcall(function() RunService:UnbindFromRenderStep("BHL_Cam") end)
         Replay.camTarget = nil
         RunService:BindToRenderStep("BHL_Cam", Enum.RenderPriority.Camera.Value + 1, function()
@@ -1438,7 +1405,7 @@ function Replay.start(name)
 end
 
 ---------------------------------------------------------------------
--- Ввод: горячие клавиши и запись
+-- Ввод
 ---------------------------------------------------------------------
 track(UIS.InputBegan:Connect(function(input, gp)
     if pcMode() and input.UserInputType == Enum.UserInputType.Keyboard and not UIS:GetFocusedTextBox() then
@@ -1461,7 +1428,6 @@ track(UIS.InputChanged:Connect(function(input)
         local p = inputToPos(input)
         addAction({ Kind = "Wheel", Dir = input.Position.Z > 0 and 1 or -1, Rx = p.rx, Ry = p.ry })
     elseif ut == Enum.UserInputType.MouseMovement then
-        -- путь курсора: не чаще 50 раз/сек и сдвиг от 2 px
         local t = nowSec()
         if t - Recorder.lastMouseT < 0.02 then return end
         local p = inputToPos(input)
@@ -1526,26 +1492,51 @@ local function queueSelf(showNotify)
 end
 
 track(LocalPlayer.OnTeleport:Connect(function()
-    if Recorder.active then Recorder.stop(false, true) end -- запись не теряется при телепорте
+    if Recorder.active then Recorder.stop(false, true) end
+    if Replay.playing then Replay.stop(true) end
+    saveNow()  -- критично: сохраняем настройки ДО телепорта
     if cfg.autoExecute then queueSelf(false) end
 end))
 if cfg.autoExecute then task.defer(queueSelf, false) end
 
 ---------------------------------------------------------------------
--- AutoPlay every match: скрипт загрузился в матче -> через 5 сек запуск макроса
--- (стартует сразу при загрузке, не ждёт интерфейс)
+-- AutoPlay every match
 ---------------------------------------------------------------------
 if IN_GAME and pcfg.autoPlay and pcfg.selectedMacro ~= "" then
     task.spawn(function()
+        local okWarn = pcall(function()
+            warn(("[BHL] AutoPlay: ожидание персонажа и MatchData, макрос «%s»"):format(pcfg.selectedMacro))
+        end)
+
+        if not LocalPlayer.Character then
+            LocalPlayer.CharacterAdded:Wait()
+        end
+        LocalPlayer.Character:WaitForChild("HumanoidRootPart", 10)
+        ReplicatedStorage:WaitForChild("MatchData", 15)
+
         task.wait(5)
-        if State.Alive and not Replay.playing and not Recorder.active then
-            Replay.start(pcfg.selectedMacro)
+
+        if not State.Alive then return end
+        if Replay.playing or Recorder.active then
+            warn("[BHL] AutoPlay: уже идёт запись/повтор — пропуск")
+            return
+        end
+
+        if not loadMacro(pcfg.selectedMacro) then
+            warn("[BHL] AutoPlay: макрос не найден:", pcfg.selectedMacro)
+            return
+        end
+
+        warn("[BHL] AutoPlay: запускаю", pcfg.selectedMacro)
+        local ok, err = pcall(Replay.start, pcfg.selectedMacro)
+        if not ok then
+            warn("[BHL] AutoPlay error:", err)
         end
     end)
 end
 
 ---------------------------------------------------------------------
--- Интерфейс Rayfield (создаётся последним, в отдельном потоке)
+-- Интерфейс Rayfield
 ---------------------------------------------------------------------
 function State.Cleanup()
     State.Alive = false
@@ -1569,7 +1560,6 @@ task.spawn(function()
         return
     end
 
-    -- уменьшаем окно как только оно появится
     task.spawn(function()
         for _ = 1, 100 do
             local done = false
@@ -1660,12 +1650,14 @@ task.spawn(function()
             MultipleOptions = false,
             Callback = function(o)
                 o = optName(o)
-                if o and o ~= NO_MACRO then pcfg.selectedMacro = o saveAll() end
+                if o and o ~= NO_MACRO then
+                    pcfg.selectedMacro = o
+                    saveNow()  -- сразу: иначе AutoPlay может прочитать старый файл
+                end
             end,
         })
     end
 
-    -- ПК: кнопки меню отключены (только F8 / F5), чтобы клик не включал запись. Телефон: кнопки.
     local function buttonsAllowed()
         if pcMode() then
             notify("Macros", "ПК: F8 — запись, F5 — запуск/стоп", 3)
@@ -1714,13 +1706,16 @@ task.spawn(function()
         Name = "Auto Execute", CurrentValue = cfg.autoExecute,
         Callback = function(v)
             cfg.autoExecute = v
-            saveAll()
+            saveNow()
             if v then task.delay(0.6, function() queueSelf(true) end) end
         end,
     })
     MacrosTab:CreateToggle({
         Name = "AutoPlay every match", CurrentValue = pcfg.autoPlay,
-        Callback = function(v) pcfg.autoPlay = v saveAll() end,
+        Callback = function(v)
+            pcfg.autoPlay = v
+            saveNow()
+        end,
     })
     statusLabel = MacrosTab:CreateLabel(pcMode() and "ПК: F8 запись | F5 запуск/стоп" or "Телефон: Record / Play")
 
@@ -1744,6 +1739,10 @@ task.spawn(function()
     })
 
     refreshMacros()
-    if Replay.playing or Recorder.active then task.defer(hideRayfield) end
-    notify("BlackHoleHub_LTTD", "by ART1XL1S — загружено", 2)
+    if Replay.playing or Recorder.active then
+        task.defer(hideRayfield)
+        notify("BlackHoleHub_LTTD", "by ART1XL1S — AutoPlay идёт", 2)
+    else
+        notify("BlackHoleHub_LTTD", "by ART1XL1S — загружено", 2)
+    end
 end)
