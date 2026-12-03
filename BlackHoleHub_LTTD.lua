@@ -318,7 +318,7 @@ local function guiTargetAt(x, y)
             for _, o in ipairs(list) do
                 local sg = o:FindFirstAncestorOfClass("ScreenGui")
                 local sz = o.AbsoluteSize
-                if sg and sg.Name ~= "BHL_Marker" and sg.IgnoreGuiInset == ignore and sz.X > 0 and sz.Y > 0
+                if sg and sg.Name:sub(1, 4) ~= "BHL_" and sg.IgnoreGuiInset == ignore and sz.X > 0 and sz.Y > 0
                     and sz.X < vp.X * 0.6 and sz.Y < vp.Y * 0.6 and meaningful(o) then
                     local area = sz.X * sz.Y
                     local item = { o = o, a = area, gy = ignore and y or (y - inset.Y) }
@@ -516,6 +516,7 @@ local Recorder = {
     lastMove = nil, lastCam = nil, lastFov = nil,
     lastMouseT = -1, lastMouseX = -100, lastMouseY = -100,
     conns = {}, waveStart = 0, snapshot = nil,
+    seen = 0, skipped = { ui = 0, touch = 0, err = 0 },
 }
 local Replay = { playing = false, token = 0, sameView = false, cross = false, cal = Vector2.new(0, 0) }
 
@@ -544,19 +545,88 @@ local function unitKeyFor(model)
     return k
 end
 
--- Rayfield-окно: клики по нему не пишем
-local rfMain
-local function overUI(x, y)
-    if not rfMain or not rfMain.Parent then
-        rfMain = nil
+-- Rayfield: ищем окно где бы оно ни лежало (gethui / CoreGui / PlayerGui)
+local rfGui
+local function findRayfield()
+    if rfGui and rfGui.Parent then return rfGui end
+    rfGui = nil
+    local roots = {}
+    pcall(function() if gethui then roots[#roots + 1] = gethui() end end)
+    pcall(function() roots[#roots + 1] = game:GetService("CoreGui") end)
+    roots[#roots + 1] = PlayerGui
+    for _, root in ipairs(roots) do
         pcall(function()
-            local root = (gethui and gethui()) or game:GetService("CoreGui")
-            local g = root:FindFirstChild("Rayfield")
-            rfMain = g and g:FindFirstChild("Main")
+            for _, g in ipairs(root:GetChildren()) do
+                if g:IsA("ScreenGui") then
+                    local m = g:FindFirstChild("Main")
+                    if m and (m:FindFirstChild("Topbar") or g.Name == "Rayfield") then rfGui = g return end
+                end
+            end
         end)
+        if rfGui then return rfGui end
     end
-    if not rfMain or not rfMain.Visible then return false end
-    local pos, size = rfMain.AbsolutePosition, rfMain.AbsoluteSize
+    return nil
+end
+
+-- Плашка «● REC» — наша собственная, кликабельна как «Стоп» (нужна на телефоне).
+-- Клики по ней не записываются.
+local recGui, recBtn
+local function hideRecOverlay()
+    pcall(function() if recGui then recGui:Destroy() end end)
+    recGui, recBtn = nil, nil
+end
+
+local function showRecOverlay()
+    hideRecOverlay()
+    pcall(function()
+        recGui = Instance.new("ScreenGui")
+        recGui.Name = "BHL_Rec"
+        recGui.IgnoreGuiInset = true
+        recGui.ResetOnSpawn = false
+        recGui.DisplayOrder = 2147483001
+        local b = Instance.new("TextButton")
+        b.Size = UDim2.fromOffset(170, 34)
+        b.AnchorPoint = Vector2.new(1, 0)
+        b.Position = UDim2.new(1, -10, 0, 10)
+        b.BackgroundColor3 = Color3.fromRGB(170, 25, 25)
+        b.TextColor3 = Color3.new(1, 1, 1)
+        b.Font = Enum.Font.GothamBold
+        b.TextSize = 15
+        b.Text = "● REC"
+        local c = Instance.new("UICorner")
+        c.CornerRadius = UDim.new(0, 8)
+        c.Parent = b
+        b.Parent = recGui
+        recGui.Parent = PlayerGui
+        recBtn = b
+        b.Activated:Connect(function()
+            if Recorder.active then Recorder.stop(false) end
+        end)
+        local t0 = Recorder.t0
+        task.spawn(function()
+            while Recorder.active and Recorder.t0 == t0 and recBtn == b do
+                local sec = math.floor(os.clock() - t0)
+                b.Text = ("● REC %d:%02d  [%s]"):format(sec // 60, sec % 60, pcMode() and "F8" or "STOP")
+                task.wait(0.5)
+            end
+        end)
+    end)
+end
+
+local function overRec(x, y)
+    if not recBtn or not recBtn.Parent then return false end
+    local ap, sz = recBtn.AbsolutePosition, recBtn.AbsoluteSize
+    return x >= ap.X - 4 and x <= ap.X + sz.X + 4 and y >= ap.Y - 4 and y <= ap.Y + sz.Y + 4
+end
+
+-- клик по нашей плашке или по открытому окну Rayfield
+local function overUI(x, y)
+    if overRec(x, y) then return true end
+    local g = findRayfield()
+    if not g or not g.Enabled then return false end
+    local main = g:FindFirstChild("Main")
+    if not main or not main.Visible then return false end
+    local pos, size = main.AbsolutePosition, main.AbsoluteSize
     local inset = GuiService:GetGuiInset()
     for _, off in ipairs({ Vector2.new(0, 0), inset }) do
         local p = pos + off
@@ -565,98 +635,6 @@ local function overUI(x, y)
         end
     end
     return false
-end
-
-local function simple(v)
-    local t = type(v)
-    return t == "number" or t == "string" or t == "boolean"
-end
-
-local function snapAttrs(model)
-    local at, vals = {}, {}
-    pcall(function()
-        for k, v in pairs(model:GetAttributes()) do
-            if simple(v) then at[k] = v end
-        end
-        for _, c in ipairs(model:GetChildren()) do
-            if c:IsA("ValueBase") then
-                local ok, v = pcall(function() return c.Value end)
-                if ok and simple(v) then vals[c.Name] = v end
-            end
-        end
-    end)
-    return at, vals
-end
-
--- слушаем атрибуты и Value-объекты юнита (уровень, цель и т.п.)
-local function hookUnit(model)
-    local conns = Recorder.conns
-    conns[#conns + 1] = model.AttributeChanged:Connect(function(attr)
-        if not Recorder.active then return end
-        local ok, val = pcall(function() return model:GetAttribute(attr) end)
-        if ok and simple(val) then
-            addAction({ Kind = "UnitAttr", Key = unitKeyFor(model), Name = model.Name, Attr = attr, Value = val })
-        end
-    end)
-    for _, c in ipairs(model:GetChildren()) do
-        if c:IsA("ValueBase") then
-            conns[#conns + 1] = c.Changed:Connect(function(nv)
-                if Recorder.active and simple(nv) then
-                    addAction({ Kind = "UnitValue", Key = unitKeyFor(model), Name = model.Name, Attr = c.Name, Value = nv })
-                end
-            end)
-        end
-    end
-end
-
--- Волна, состояние матча, деньги, юниты — пишем всё
-local function hookRecorderSources()
-    Recorder.waveStart = os.clock()
-    local snap = { Wave = curWave(), Money = getMoney(), State = {}, Units = {} }
-    local conns = Recorder.conns
-
-    local md = ReplicatedStorage:FindFirstChild("MatchData")
-    if md then
-        for _, v in ipairs(md:GetChildren()) do
-            if v:IsA("ValueBase") then
-                local ok, val = pcall(function() return v.Value end)
-                if ok and simple(val) then
-                    snap.State[v.Name] = val
-                    conns[#conns + 1] = v.Changed:Connect(function(nv)
-                        if not Recorder.active then return end
-                        if v.Name == "CurrentWave" then
-                            Recorder.waveStart = os.clock()
-                            addAction({ Kind = "Wave", Value = nv })
-                        else
-                            addAction({ Kind = "State", Name = v.Name, Value = nv }, true)
-                        end
-                    end)
-                end
-            end
-        end
-    end
-
-    local lbl = resolveFrom(PlayerGui, { "Match", "MoneyFrame", "GameMoney" })
-    if lbl and lbl:IsA("TextLabel") then
-        conns[#conns + 1] = lbl:GetPropertyChangedSignal("Text"):Connect(function()
-            if not Recorder.active then return end
-            local m = getMoney()
-            if m then addAction({ Kind = "Money", Value = m }, true) end
-        end)
-    end
-
-    local troops = workspace:FindFirstChild("Troops")
-    if troops then
-        for _, u in ipairs(troops:GetChildren()) do
-            local okp, pv = pcall(function() return u:GetPivot().Position end)
-            snap.Units[#snap.Units + 1] = {
-                Key = unitKeyFor(u), Name = u.Name,
-                Pos = okp and { r3(pv.X), r3(pv.Y), r3(pv.Z) } or nil,
-            }
-            hookUnit(u)
-        end
-    end
-    Recorder.snapshot = snap
 end
 
 ---------------------------------------------------------------------
@@ -841,10 +819,15 @@ function Recorder.start()
     Recorder.lastWorld, Recorder.lastMove, Recorder.lastCam, Recorder.lastFov = nil, nil, nil, nil
     Recorder.lastMouseT, Recorder.lastMouseX, Recorder.lastMouseY = -1, -100, -100
     Recorder.conns = {}
+    Recorder.seen, Recorder.skipped = 0, { ui = 0, touch = 0, err = 0 }
     if cfg.recordRemote then pcall(installHook) end
     Recorder.t0 = os.clock()
     Recorder.name = name
     Recorder.active = true
+    -- окно Rayfield скрываем на время записи, чтобы клики по нему не попали в макрос
+    local rg = findRayfield()
+    if rg then Recorder.rfWasEnabled = rg.Enabled rg.Enabled = false end
+    showRecOverlay()
     hookRecorderSources()
 
     local char = LocalPlayer.Character
@@ -870,6 +853,10 @@ function Recorder.stop(byUi, sync)
     Recorder.active = false
     Recorder.saving = true
     Recorder.busyUntil = os.clock() + 3
+    hideRecOverlay()
+    local rg = findRayfield()
+    if rg and Recorder.rfWasEnabled ~= nil then rg.Enabled = Recorder.rfWasEnabled end
+    Recorder.rfWasEnabled = nil
     Recorder.endT = nowSec()
     for _, c in ipairs(Recorder.conns or {}) do pcall(function() c:Disconnect() end) end
     Recorder.conns = {}
@@ -912,6 +899,10 @@ function Recorder.finish(byUi)
 
     local stats = {}
     for _, a in ipairs(actions) do stats[a.Kind] = (stats[a.Kind] or 0) + 1 end
+    stats.ClicksSeen = Recorder.seen
+    stats.ClicksSkippedMenu = Recorder.skipped.ui
+    stats.ClicksSkippedTouch = Recorder.skipped.touch
+    stats.ClicksFallback = Recorder.skipped.err
 
     local data = newMacroData(Recorder.name)
     local md = ReplicatedStorage:FindFirstChild("MatchData")
@@ -925,7 +916,7 @@ function Recorder.finish(byUi)
 
     local ok = saveMacro(Recorder.name, data)
     if ok then
-        notify("Запись", ("■ Сохранено «%s»: %d действий, %.0f сек"):format(Recorder.name, #actions, endT), 4)
+        notify("Запись", ("■ Сохранено «%s»: %d действий, %.0f сек\nКликов нажато: %d (мимо меню: %d, тач без кнопки: %d)"):format(Recorder.name, #actions, endT, Recorder.seen, Recorder.skipped.ui, Recorder.skipped.touch), 5)
     else
         notify("Запись", "Ошибка сохранения!", 4)
     end
@@ -962,6 +953,36 @@ local function buttonIndex(ut)
     return nil
 end
 
+-- сборка действия-клика (цель: кнопка GUI / юнит / точка в мире)
+local function buildClick(input, ut, b, p, gp)
+    local gui, go = guiTargetAt(p.x, p.y)
+    -- тач, который съела игра и не привязан к кнопке (джойстик, прыжок) — пропускаем
+    if ut == Enum.UserInputType.Touch and gp and not gui then return false end
+
+    local a = { Kind = "Click", Button = b, Hold = 0, Rx = p.rx, Ry = p.ry, X = p.x, Y = p.y }
+    if gui then
+        a.Gui, a.Go = gui, go
+        a.Kind = classifyGui(gui)
+        if a.Kind == "Vote" then a.Name = gui[#gui] end
+        if a.Kind == "Upgrade" or a.Kind == "Target" or a.Kind == "Sell" then a.Key = Recorder.selectedKey end
+    else
+        local w = worldInfo(p.x, p.y)
+        if w then
+            a.Pos = w.Pos
+            if w.Model then
+                a.Kind = "Select"
+                a.Key = unitKeyFor(w.Model)
+                a.Name = w.Model.Name
+                a.UnitPos, a.Off = w.UnitPos, w.Off
+                Recorder.selectedKey = a.Key
+            else
+                Recorder.lastWorld, Recorder.lastWorldClock = a, os.clock()
+            end
+        end
+    end
+    return a
+end
+
 local function onInput(input, down, gp)
     if not Recorder.active then return end
     local ut = input.UserInputType
@@ -986,31 +1007,20 @@ local function onInput(input, down, gp)
     local p = inputToPos(input)
 
     if down then
-        if overUI(p.x, p.y) then return end
-        local gui, go = guiTargetAt(p.x, p.y)
-        -- тач, который съела игра и не привязан к кнопке (джойстик, прыжок) — пропускаем
-        if ut == Enum.UserInputType.Touch and gp and not gui then return end
-
-        local a = { Kind = "Click", Button = b, Hold = 0, Rx = p.rx, Ry = p.ry, X = p.x, Y = p.y }
-        if gui then
-            a.Gui, a.Go = gui, go
-            a.Kind = classifyGui(gui)
-            if a.Kind == "Vote" then a.Name = gui[#gui] end
-            if a.Kind == "Upgrade" or a.Kind == "Target" or a.Kind == "Sell" then a.Key = Recorder.selectedKey end
-        else
-            local w = worldInfo(p.x, p.y)
-            if w then
-                a.Pos = w.Pos
-                if w.Model then
-                    a.Kind = "Select"
-                    a.Key = unitKeyFor(w.Model)
-                    a.Name = w.Model.Name
-                    a.UnitPos, a.Off = w.UnitPos, w.Off
-                    Recorder.selectedKey = a.Key
-                else
-                    Recorder.lastWorld, Recorder.lastWorldClock = a, os.clock()
-                end
-            end
+        Recorder.seen = Recorder.seen + 1
+        if overUI(p.x, p.y) then
+            Recorder.skipped.ui = Recorder.skipped.ui + 1
+            return
+        end
+        local ok, a = pcall(buildClick, input, ut, b, p, gp)
+        if ok and a == false then
+            Recorder.skipped.touch = Recorder.skipped.touch + 1
+            return
+        end
+        if not ok or not a then
+            -- ошибка при разборе цели: клик всё равно записываем (по координатам), чтобы ничего не терять
+            Recorder.skipped.err = Recorder.skipped.err + 1
+            a = { Kind = "Click", Button = b, Hold = 0, Rx = p.rx, Ry = p.ry, X = p.x, Y = p.y }
         end
         addAction(a)
         Recorder.pendClick[b] = a
@@ -1082,6 +1092,8 @@ function Replay.stop(silent)
     Replay.playing = false
     Replay.token = Replay.token + 1
     if Replay.conn then Replay.conn:Disconnect() Replay.conn = nil end
+    pcall(function() RunService:UnbindFromRenderStep("BHL_Cam") end)
+    Replay.camTarget = nil
     for a in pairs(heldClicks) do pcall(pressUp, a) end
     for kc in pairs(heldKeys) do sendKey(kc, false) end
     heldClicks, heldKeys = {}, {}
@@ -1227,6 +1239,17 @@ local function fireRemote(a)
     end
 end
 
+-- Нажатие кнопки интерфейса событиями (без координат): Down / Up / Click / Activated
+local function fireButton(obj)
+    if not firesignal then return false end
+    local fired = false
+    for _, sig in ipairs({ "MouseButton1Down", "MouseButton1Up", "MouseButton1Click", "Activated" }) do
+        local ok = pcall(function() firesignal(obj[sig]) end)
+        fired = fired or ok
+    end
+    return fired
+end
+
 local function runEntry(e)
     local a, f = e.a, e.f
     if f == "Move" then
@@ -1239,6 +1262,7 @@ local function runEntry(e)
             if cam.CameraType ~= Enum.CameraType.Scriptable then cam.CameraType = Enum.CameraType.Scriptable end
             cam.CFrame = CFrame.new(unpack(a.CFrame))
             if a.Fov then cam.FieldOfView = a.Fov end
+            Replay.camTarget = { cf = cam.CFrame, fov = a.Fov }
         end
     elseif f == "Remote" then
         fireRemote(a)
@@ -1258,6 +1282,15 @@ local function runEntry(e)
         a._pos = pos
         if pos and pcMode() then sendMove(pos) end
     elseif f == "ClickDown" then
+        -- режим Signal: кнопки интерфейса жмём событиями, остальное — как обычно
+        if cfg.clickMode == "Signal" and a.Gui and a.Button == 1 then
+            local obj = resolveFrom(PlayerGui, a.Gui)
+            while obj and obj ~= PlayerGui and not obj:IsA("GuiButton") do obj = obj.Parent end
+            if obj and obj ~= PlayerGui and isShown(obj) and fireButton(obj) then
+                marker(guiPoint(obj, 0.5, 0.5), Color3.fromRGB(255, 200, 0))
+                return
+            end
+        end
         local pos = a._pos
         if not pos then
             pos = resolveClick(a)
@@ -1310,6 +1343,18 @@ function Replay.start(name)
     task.spawn(function()
         if not remoteMode then autoCalibrate() end
         if not Replay.playing or Replay.token ~= myToken or not State.Alive then return end
+
+        -- камера держится принудительно (игровой скрипт камеры не сможет её сдвинуть)
+        pcall(function() RunService:UnbindFromRenderStep("BHL_Cam") end)
+        Replay.camTarget = nil
+        RunService:BindToRenderStep("BHL_Cam", Enum.RenderPriority.Camera.Value + 1, function()
+            local t, c = Replay.camTarget, workspace.CurrentCamera
+            if t and c and Replay.playing then
+                c.CameraType = Enum.CameraType.Scriptable
+                c.CFrame = t.cf
+                if t.fov then c.FieldOfView = t.fov end
+            end
+        end)
 
         local i, lastStatus = 1, 0
         local startClock = os.clock()
@@ -1578,7 +1623,7 @@ task.spawn(function()
         Name = "Record",
         Callback = function()
             if not buttonsAllowed() then return end
-            if Recorder.active then Recorder.stop(true) else task.spawn(Recorder.start) end
+            if Recorder.active then Recorder.stop(false) else task.spawn(Recorder.start) end
         end,
     })
     MacrosTab:CreateButton({
@@ -1590,17 +1635,21 @@ task.spawn(function()
         end,
     })
     MacrosTab:CreateDropdown({
-        Name = "Click Mode (Roblox / Human / Remote)",
-        Options = { "Roblox", "Human", "Remote" }, CurrentOption = { cfg.clickMode },
+        Name = "Click Mode (Roblox / Signal / Human / Remote)",
+        Options = { "Roblox", "Signal", "Human", "Remote" }, CurrentOption = { cfg.clickMode },
         MultipleOptions = false,
         Callback = function(o)
             local m = optName(o)
-            if m == "Human" and not (HUMAN_OK and pcMode()) then
+            if m == "Signal" and not firesignal then
+                cfg.clickMode = "Roblox"
+                notify("Click", "Signal недоступен (нет firesignal) — Roblox", 4)
+            elseif m == "Human" and not (HUMAN_OK and pcMode()) then
                 cfg.clickMode = "Roblox"
                 notify("Click", "Human недоступен (нужен ПК и mousemoveabs) — Roblox", 4)
             else
                 cfg.clickMode = m
                 if m == "Human" then notify("Click", "Human: Roblox в полноэкранном режиме (F11)", 4) end
+                if m == "Signal" then notify("Click", "Signal: кнопки интерфейса нажимаются событиями, без координат", 4) end
                 if m == "Remote" then notify("Click", "Remote: повтор вызовов сервера (макрос должен быть записан с Record Remotes)", 5) end
             end
             saveAll()
